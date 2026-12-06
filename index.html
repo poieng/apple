@@ -3,11 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="工作台" />
   <title>个人工作台 · Workspace</title>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.1/dist/umd/supabase.min.js"></script>
   <style>
     :root {
       --bg: #F5F5F7;
@@ -95,6 +96,7 @@
     .sync-status { font-size: 12px; color: var(--text-sub); display: flex; align-items: center; gap: 6px; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); }
     .dot.syncing { background: var(--warn); }
+    .dot.error { background: var(--danger); }
 
     /* Bento Grid 四宫格 */
     .bento-grid {
@@ -294,7 +296,7 @@
 
       <div class="sync-status">
         <span class="dot" id="sync-dot"></span>
-        <span id="sync-text">云端已同步</span>
+        <span id="sync-text">准备连接云端...</span>
       </div>
     </header>
 
@@ -387,14 +389,22 @@
 
   <script>
     // ==========================================
-    // 【核心配置区】已配置完成
+    // 【核心配置区】已适配新版 Publishable Key
     // ==========================================
     const SUPABASE_URL = 'https://aygwcgidxcudbecsyash.supabase.co';
     const SUPABASE_ANON_KEY = 'sb_publishable_NikjOdhbGATUIh3PVCQPDg_7da5r__h';
-    const ACCESS_PASSCODE = '021011'; // 建议改成你自己的访问密码
+    const ACCESS_PASSCODE = '021011';
     // ==========================================
 
-    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    // 显式注入 apikey 请求头，确保新版 sb_publishable_ 密钥 100% 通过网关验证
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: {
+        headers: {
+          apikey: SUPABASE_ANON_KEY
+        }
+      }
+    });
+
     let currentDate = getTodayStr();
     let selectedWorkoutType = '力量训练';
     let appData = {
@@ -436,53 +446,96 @@
       }
     }
 
+    function normalizeData(raw) {
+      const safe = (raw && typeof raw === 'object') ? raw : {};
+      return {
+        work: Array.isArray(safe.work) ? safe.work : [],
+        life: Array.isArray(safe.life) ? safe.life : [],
+        remind: Array.isArray(safe.remind) ? safe.remind : [],
+        workouts: (safe.workouts && typeof safe.workouts === 'object') ? safe.workouts : {},
+        journals: (safe.journals && typeof safe.journals === 'object') ? safe.journals : {}
+      };
+    }
+
     async function initApp() {
       document.getElementById('date-picker').value = currentDate;
       updateDateDisplay();
+
+      // 先从本地缓存快速首屏渲染，避免白屏等待
+      const cached = localStorage.getItem('ws_cache_data');
+      if (cached) {
+        try {
+          appData = normalizeData(JSON.parse(cached));
+          renderAll();
+        } catch (e) {}
+      }
+
       await loadFromCloud();
 
+      // 开启实时跨端同步监听
       sb.channel('workspace-sync')
         .on('postgres_changes', { event: '*', schema: 'public', table: 'workspace_records' }, payload => {
           if (payload.new && payload.new.id === 'main_data') {
-            appData = { ...appData, ...payload.new.content };
+            appData = normalizeData(payload.new.content);
+            localStorage.setItem('ws_cache_data', JSON.stringify(appData));
             renderAll();
-            setSyncState('云端实时已同步', false);
+            setSyncState('云端实时已同步', 'ok');
           }
         })
         .subscribe();
     }
 
     async function loadFromCloud() {
-      setSyncState('正在拉取云端数据...', true);
+      setSyncState('正在拉取云端数据...', 'syncing');
       const { data, error } = await sb
         .from('workspace_records')
         .select('content')
         .eq('id', 'main_data')
-        .single();
+        .maybeSingle();
+
+      if (error) {
+        console.error('读取云端失败:', error);
+        setSyncState(`读取失败: ${error.message}`, 'error');
+        return;
+      }
 
       if (data && data.content) {
-        appData = { ...appData, ...data.content };
-      } else if (error && error.code === 'PGRST116') {
+        appData = normalizeData(data.content);
+        localStorage.setItem('ws_cache_data', JSON.stringify(appData));
+        renderAll();
+        setSyncState('云端已同步', 'ok');
+      } else {
+        // 如果数据库里还没有 main_data 这一行，主动创建
         await saveToCloud();
       }
-      renderAll();
-      setSyncState('云端已同步', false);
     }
 
     async function saveToCloud() {
-      setSyncState('同步中...', true);
-      await sb.from('workspace_records').upsert({
-        id: 'main_data',
-        content: appData,
-        updated_at: new Date().toISOString()
-      });
-      setSyncState('云端已同步', false);
+      localStorage.setItem('ws_cache_data', JSON.stringify(appData));
+      setSyncState('同步中...', 'syncing');
+
+      const { error } = await sb
+        .from('workspace_records')
+        .upsert({
+          id: 'main_data',
+          content: appData,
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'id' });
+
+      if (error) {
+        console.error('写入云端失败:', error);
+        setSyncState(`同步失败: ${error.message}`, 'error');
+      } else {
+        setSyncState('云端已同步', 'ok');
+      }
     }
 
-    function setSyncState(text, syncing) {
+    function setSyncState(text, status) {
       document.getElementById('sync-text').innerText = text;
       const dot = document.getElementById('sync-dot');
-      syncing ? dot.classList.add('syncing') : dot.classList.remove('syncing');
+      dot.className = 'dot';
+      if (status === 'syncing') dot.classList.add('syncing');
+      if (status === 'error') dot.classList.add('error');
     }
 
     function switchTab(tab) {
